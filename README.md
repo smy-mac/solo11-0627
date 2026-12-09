@@ -16,6 +16,38 @@ cat outlines.goc | python3 -B -m glyph_outline_container verify -
 
 `glyph` 要求可以寻址且过程中保持稳定的普通文件。成功输出一行 JSON，`scope=full` 表示检查了整包或整份原始流，`scope=directory_and_closure` 表示检查了目录及根字形的可达记录。局部读取可跳过未引用记录，也跳过全包摘要验证。`count` 是输出字形数，`raw_sha256` 是完整 GOR1 的摘要。`glyph` 另外报告目录总数和实际加载记录数。错误输出到 stderr，格式为 `类别 输入角色 [零基偏移]`，退出状态非零。
 
+## 修复归档与取回（GOCR1）
+
+离线归档后 GOC1 可能有小段字节被覆盖或尾部缺失。`archive` 在包完好时生成一个很小的 GOCR1 修复文件（格式见 [FORMAT.md](FORMAT.md)），`restore` 日后仅凭受损普通文件、修复文件和归档时独立保存的整包 SHA-256 即可逐字节取回原包，不需要原始 GOR1 或另一份完好 GOC1。两个入口是独立进程，路径可以是绝对或相对路径，工作目录任意；也提供别名 `make-repair`/`backup`（归档）与 `recover`/`mend`/`repair`（取回）。
+
+归档（在归档机上，包必须先通过现有整包验证；带循环引用或变换越界的包即使校验值正确也会被拒绝）：
+
+```sh
+python3 -B -m glyph_outline_container archive outlines.goc \
+    --output outlines.gocr
+# 成功 JSON 中保存 pack_sha256（原 GOC1 整文件 SHA-256）与 repair_sha256；
+# 把 outlines.gocr 与该摘要分开保存到离线介质。
+```
+
+取回（在另一台机器上，只需源码目录或安装本包的环境、受损包、`outlines.gocr` 和那份摘要）：
+
+```sh
+SHA=<归档时 JSON 给出的 pack_sha256，64 位十六进制>
+python3 -B -m glyph_outline_container restore outlines.damaged.goc \
+    --repair outlines.gocr --sha256 "$SHA" \
+    --output outlines.restored.goc
+python3 -B -m glyph_outline_container verify outlines.restored.goc
+python3 -B -m glyph_outline_container decode outlines.restored.goc \
+    --output outlines.restored.gor
+sha256sum outlines.restored.goc   # 应等于独立保存的 $SHA
+```
+
+保证覆盖：原包任意位置不超过 4096 个连续字节的等长覆盖（含跨越 4096 字节块边界、包头、目录或尾部受损），以及不超过 4096 字节的纯尾部截断（含很小的包被截断到零字节）；完好副本也可用同一入口取回（JSON 中 `recovery=intact`）。产物与归档前 GOC1 逐字节相同，通过现有 `verify` 并可由现有 `decode` 还原原 GOR1。超出保证范围的损坏要么仍恢复成功，要么以非零状态明确拒绝。
+
+修复文件本身受损时同样非零退出，且诊断可区分来源：截断为 `repair_truncated repair <偏移>`、尾随垃圾为 `repair_trailing repair <偏移>`、超限/不一致声明为 `repair_declaration repair <字段偏移>`、正文校验失败为 `repair_checksum repair`、修复文件与独立摘要不绑定（包括误用另一份同长度合法包的修复文件）为 `repair_binding digest`、摘要参数格式错误为 `digest_format digest`。受损包与修复文件任一不是普通文件、目标是符号链接或硬链接到任一输入（同 inode）分别报 `source_type`/`target_type`/`same_file`。
+
+两个入口都复用同一原子发布器：先在目标同目录写 `.goc-<哈希>.part`（合作锁为持久 `.goc-<哈希>.lock`），校验并 `fsync` 后原子 `replace` 再同步目录；发布前被 `SIGKILL` 时旧目标字节保持不变，清理陈旧 `.part` 后用原命令重跑即可。输入文件全程只读。修复文件逻辑长度至多为原包的 28% 加 12 KiB（本格式对 16 MiB 以内的包实际约 140 KiB 上限）；每次操作私有暂存峰值不超过 48 MiB，单次读写请求不超过 64 KiB（可用 `--chunk` 进一步收紧）。
+
 ## 增量接口
 
 ```python
@@ -46,6 +78,9 @@ with open('outlines.gor', 'rb') as source, open('outlines.goc', 'wb') as output:
 ```sh
 python3 -B -m unittest discover -s tests -v
 python3 -B tools/verify_baseline.py --report-dir /tmp/goc-report
+python3 -B tools/verify_repair.py --report-dir /tmp/goc-repair-report
 ```
+
+`verify_repair.py` 是修复功能的可执行资源回归：先运行全套 `unittest`（含小包恶劣输入矩阵、修复文件损坏诊断、两个入口在发布前被 `SIGKILL` 后旧目标保留与重跑、第二次不同位置损坏复用同一修复文件），再用仓库种子 86271 的三类基线字形负载（`smooth`/`random`/`shared` 各两次，共六包/进程）在每轮两个独立进程中各处理六包，预热一轮后正式重复三轮；每包实际生成 GOCR1、制造保证模型内损坏并取回，逐包核对字节、生产 `verify` 与 `decode` 结果，按所有正式轮次的最大值判定修复文件长度（≤28% N + 12 KiB）、私有暂存峰值（≤48 MiB）和单次读写请求（≤64 KiB），并用 `wait4` 记录工作进程峰值 RSS。随后单独运行 340 个简单字形（每字形一条 4096 点轮廓，两坐标同号并在 ±2147483647 间交替、标志从 0 起交替）的近上限用例，对同一已发布修复文件制造跨边界覆盖与 4096 字节尾部截断并核对。报告写入 `--report-dir/repair-report.json`（及 `.sha256`），全部检查通过时退出 0。应在预配额和断网的 Runner 中执行。
 
 基线在临时源码副本运行全套测试。每轮两个独立进程各发布六组 encode、decode、glyph 产物，共一轮预热、三轮实测。每轮结束使用独立参考解释器验收三个输出。`throughput` 是三轮每秒完成包组数的中位数。`peak_rss` 是控制器通过 `wait4` 得到的六个实测工作 PID 生命周期峰值中的最大值，统一为 KiB。末行 JSON 包含完整测试和工作进程 stdout/stderr、退出状态、输入摘要、每轮测量及环境信息。应在预配额和断网的 Runner 中执行。报告保留当前执行环境，目标 Mac 性能须在目标环境另行实测。

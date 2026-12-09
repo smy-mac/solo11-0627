@@ -17,6 +17,13 @@ from pathlib import Path
 from .codec import Budget, CodecError, Limits
 from .stream import Decoder, Encoder, glyph, write_all
 
+REPAIR_ALIASES = {
+    'make-repair': 'archive', 'repair-create': 'archive', 'archive-pack': 'archive',
+    'backup': 'archive',
+    'recover': 'restore', 'repair': 'restore', 'mend': 'restore',
+    'restore-pack': 'restore', 'retrieve': 'restore', 'repair-restore': 'restore',
+}
+
 
 def remaining(deadline, role):
     seconds = deadline - time.monotonic()
@@ -77,10 +84,24 @@ def check_target(directory, name, source_info):
         raise CodecError('same_file', 'output')
 
 
+def check_targets(directory, name, source_infos):
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise CodecError('target_type', 'output')
+    target_identity = identity(info)
+    for source_info in source_infos:
+        if target_identity == identity(source_info):
+            raise CodecError('same_file', 'output')
+
+
 @contextmanager
-def publication(path, source_info, deadline, barrier):
+def publication(path, source_info, deadline, barrier, extra_source_infos=()):
     target = Path(path)
     name = target.name
+    source_infos = (source_info,) + tuple(extra_source_infos)
     lock_key = unicodedata.normalize('NFD', name).casefold() if sys.platform == 'darwin' else name
     if re.fullmatch(r'\.goc-[0-9a-f]{64}\.(lock|part)', lock_key):
         raise CodecError('target_reserved', 'output')
@@ -100,7 +121,7 @@ def publication(path, source_info, deadline, barrier):
             if exc.errno in (errno.EACCES, errno.EAGAIN):
                 raise CodecError('busy', 'output') from exc
             raise
-        check_target(directory, name, source_info)
+        check_targets(directory, name, source_infos)
         try:
             stale = os.stat(part, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
@@ -120,7 +141,7 @@ def publication(path, source_info, deadline, barrier):
                 if barrier is not None:
                     barrier(deadline)
                 remaining(deadline, 'output')
-                check_target(directory, name, source_info)
+                check_targets(directory, name, source_infos)
                 os.replace(part, name, src_dir_fd=directory, dst_dir_fd=directory)
                 committed = True
                 try:
@@ -209,17 +230,27 @@ def test_barrier(deadline):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='glyph_outline_container')
     sub = parser.add_subparsers(dest='action', required=True)
-    for action in ('encode', 'decode', 'verify', 'glyph'):
-        command = sub.add_parser(action)
+    for action in ('encode', 'decode', 'verify', 'glyph', 'archive', 'restore'):
+        command = sub.add_parser(
+            action,
+            aliases=({'archive': ('make-repair', 'repair-create', 'archive-pack', 'backup'),
+                      'restore': ('recover', 'repair', 'mend', 'restore-pack',
+                                  'retrieve', 'repair-restore')}.get(action, ())))
         command.add_argument('input')
         if action != 'verify':
             command.add_argument('--output', required=True)
         if action == 'glyph':
             command.add_argument('--id', required=True, type=int)
+        if action == 'restore':
+            command.add_argument('--repair', required=True,
+                                 help='GOCR1 repair file produced by archive')
+            command.add_argument('--sha256', required=True,
+                                 help='independently saved whole-GOC1 SHA-256 (64 hex)')
         for name, field in Limits.__dataclass_fields__.items():
             command.add_argument('--' + name.replace('_', '-'), dest=name, default=field.default,
                                  type=float if name == 'seconds' else int)
     args = parser.parse_args(argv)
+    canonical = REPAIR_ALIASES.get(args.action, args.action)
     try:
         limits = Limits(**{name: getattr(args, name) for name in Limits.__dataclass_fields__})
         glyph_id = getattr(args, 'id', None)
@@ -229,8 +260,17 @@ def main(argv=None):
         parser.error(f'limit_or_id argument {exc}')
     try:
         barrier = test_barrier if os.environ.get('GOC_TEST_BARRIER') == '1' else None
-        print(json.dumps(operate(args.action, args.input, getattr(args, 'output', None),
-                                 glyph_id, limits=limits, barrier=barrier), sort_keys=True))
+        if canonical in ('archive', 'restore'):
+            from . import repair
+            result = repair.run_action(
+                canonical, args.input, args.output,
+                repair=getattr(args, 'repair', None),
+                sha256=getattr(args, 'sha256', None),
+                limits=limits, barrier=barrier)
+        else:
+            result = operate(args.action, args.input, getattr(args, 'output', None),
+                             glyph_id, limits=limits, barrier=barrier)
+        print(json.dumps(result, sort_keys=True))
     except CodecError as exc:
         print(exc, file=sys.stderr)
         return 1
