@@ -296,25 +296,42 @@ def expand(root, load, budget, known, output=False):
 
     ends, points = [], []
 
-    def materialize(glyph_id, incoming):
+    def materialize(glyph_id, incoming, outer_a=1, outer_b=0, outer_c=0, outer_d=1,
+                    outer_tx=0, outer_ty=0):
+        """Flatten top-down, carrying the affine transform accumulated from the
+        root. i32 is a property of points, so range is checked only when the
+        accumulated transform is applied to a real leaf point; intermediate
+        matrix/translation components are allowed arbitrary integer magnitude.
+        An outer translation can therefore keep final points in range while
+        an edge that overflows on its child's actual points still fails."""
         budget.tick(incoming)
         budget.charge('visits', 1, incoming)
         kind, body, offset = load(glyph_id)
         if kind == 0:
             local_ends, local_points = raw_outline(body, offset, budget)
-            ends.extend(len(points) + end for end in local_ends)
-            points.extend(local_points)
+            starts_at = len(points)
+            transformed = []
+            for x, y, flag in local_points:
+                nx = outer_a * x + outer_b * y + outer_tx
+                ny = outer_c * x + outer_d * y + outer_ty
+                if not (I32_MIN <= nx <= I32_MAX and I32_MIN <= ny <= I32_MAX):
+                    budget.fail('transform_range', incoming)
+                transformed.append((nx, ny, flag))
+            ends.extend(starts_at + end for end in local_ends)
+            points.extend(transformed)
             return
         for position, (child, a, b, c, d, tx, ty) in components(body, offset, budget, charge=False):
             first = len(points)
-            materialize(child, position)
+            # The child edge is applied first, then the transform accumulated
+            # above it: p' = M0*(M*p + t) + t0 = (M0*M)*p + (M0*t + t0).
+            next_a = outer_a * a + outer_b * c
+            next_b = outer_a * b + outer_b * d
+            next_c = outer_c * a + outer_d * c
+            next_d = outer_c * b + outer_d * d
+            next_tx = outer_a * tx + outer_b * ty + outer_tx
+            next_ty = outer_c * tx + outer_d * ty + outer_ty
+            materialize(child, position, next_a, next_b, next_c, next_d, next_tx, next_ty)
             budget.charge('transforms', len(points) - first, position)
-            for index in range(first, len(points)):
-                x, y, flag = points[index]
-                nx, ny = a*x + b*y + tx, c*x + d*y + ty
-                if not (I32_MIN <= nx <= I32_MAX and I32_MIN <= ny <= I32_MAX):
-                    budget.fail('transform_range', position)
-                points[index] = nx, ny, flag
 
     plan(root, 0, None)
     if budget.visits + total_occurrences > budget.limits.visits:

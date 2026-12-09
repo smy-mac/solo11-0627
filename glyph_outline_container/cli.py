@@ -43,11 +43,12 @@ def chunks(stream, limits, deadline, role, stdin=False):
 
 
 def run_session(cls, source, limits, deadline, *, writer=None, stdin=False,
-                scratch_reserve=0):
+                scratch_reserve=0, backing=None):
     role = 'pack' if cls is Decoder else 'raw'
     with ExitStack() as cleanup:
         session = cls(writer, limits=limits, deadline=deadline,
-                      scratch_reserve=scratch_reserve, private_output=writer is not None)
+                      scratch_reserve=scratch_reserve, private_output=writer is not None,
+                      backing=backing)
         cleanup.callback(session.close)
         try:
             for block in chunks(source, limits, deadline, role, stdin):
@@ -176,7 +177,7 @@ def operate(action, path, output=None, glyph_id=None, *, limits=None, barrier=No
                     verify_output(dest, result, limits, deadline)
                 elif action == 'decode':
                     result = run_session(Decoder, source, limits, deadline,
-                                         writer=dest.write, stdin=is_stdin)
+                                         writer=dest.write, stdin=is_stdin, backing=dest)
                     verify_output(dest, result, limits, deadline)
                 else:
                     result = run_session(Encoder, source, limits, deadline,

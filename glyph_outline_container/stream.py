@@ -75,17 +75,33 @@ class Session:
     packed = False
 
     def __init__(self, writer=None, receiver=None, *, limits=None, deadline=None,
-                 scratch_dir=None, scratch_reserve=0, private_output=False):
+                 scratch_dir=None, scratch_reserve=0, private_output=False, backing=None):
         self.limits = limits if limits is not None else Limits()
         self.scratch_dir = scratch_dir
         if type(scratch_reserve) is not int or scratch_reserve < 0:
             raise ValueError('scratch_reserve')
         self.scratch_reserve = scratch_reserve
         self.private_output = private_output
+        # A seekable read/write file used both as the writer destination and
+        # as the backing store for validated bodies (decode publication only).
+        # The session never opens or closes it; the caller owns its lifecycle.
+        if backing is not None:
+            if not self.packed:
+                raise ValueError('backing')
+            if writer is None:
+                raise ValueError('backing')
+            if not all(callable(getattr(backing, name, None))
+                       for name in ('seek', 'read', 'write')):
+                raise ValueError('backing')
+        self.backing = backing
         self.busy = False
         self.reentered = False
         self.store = self.parser = None
         self.reset(writer, receiver, deadline=deadline)
+
+    @property
+    def backed(self):
+        return self.backing is not None
 
     def _dispose(self):
         parser, store = self.parser, self.store
@@ -114,12 +130,18 @@ class Session:
         self.budget = Budget(self.limits, 'pack' if self.packed else 'raw', deadline)
         self.writer, self.receiver = writer, receiver
         self.position = self.accepted = self.output_size = self.stored = 0
+        self.scratch_peak = 0
         self.input_hash, self.output_hash = hashlib.sha256(), hashlib.sha256()
         self.raw_hash = hashlib.sha256()
         self.table = {}
         self.result = None
         try:
-            self.store = tempfile.TemporaryFile(dir=self.scratch_dir)
+            if self.backed:
+                # Caller's publication file holds both the output stream and
+                # every validated body; no extra private data file is needed.
+                self.store = None
+            else:
+                self.store = tempfile.TemporaryFile(dir=self.scratch_dir)
             self.parser = self._parse()
             self.needed = next(self.parser)
             self.state = 'active'
@@ -192,13 +214,14 @@ class Session:
             self.budget.tick(self.accepted)
             self.result = dict(count=self.count, input_sha256=self.input_hash.hexdigest(),
                                output_sha256=self.output_hash.hexdigest(),
-                               raw_sha256=self.raw_hash.hexdigest(), output_bytes=self.output_size)
+                               raw_sha256=self.raw_hash.hexdigest(), output_bytes=self.output_size,
+                               scratch_peak=self.scratch_peak)
             self._dispose()
             self.state = 'finished'
             return self.result
         except OSError as exc:
             self._abort()
-            raise CodecError('io', 'scratch') from exc
+            raise CodecError('io', 'output' if self.backed else 'scratch') from exc
         except BaseException:
             self._abort()
             raise
@@ -206,7 +229,19 @@ class Session:
             self.busy = False
 
     def _scratch(self, stored, output, offset):
-        if stored + self.scratch_reserve + (output if self.private_output else 0) > self.limits.scratch:
+        # Private data-file logical length: the body store plus, for a
+        # private publication session, the unpublished output stream. With an
+        # output-backed session both live in the same file, so it is counted
+        # only once via its output length.
+        if self.backed:
+            used = output if self.private_output else 0
+        else:
+            used = stored + self.scratch_reserve
+            if self.private_output:
+                used += output
+        if used > self.scratch_peak:
+            self.scratch_peak = used
+        if used > self.limits.scratch:
             self.budget.fail('limit_scratch', offset)
 
     def _check_output(self, size, offset):
@@ -229,11 +264,19 @@ class Session:
         self.output_size = size
 
     def _record(self, glyph_id, kind, body, source, start, span):
-        self._scratch(self.stored + len(body), self.output_size, source)
-        self.store.seek(self.stored)
-        write_all(self.store.write, body, self.budget, 'scratch')
-        self.table[glyph_id] = (kind, self.stored, len(body), source, start, span)
-        self.stored += len(body)
+        if self.backed:
+            # The header and body are emitted into the backing output stream
+            # below; remember where the body will land so _load can read it
+            # back. The prospective length is checked before any write.
+            body_start = self.output_size + (5 if self.packed else 0)
+            self._scratch(0, body_start + len(body), source)
+            self.table[glyph_id] = (kind, body_start, len(body), source, start, span)
+        else:
+            self._scratch(self.stored + len(body), self.output_size, source)
+            self.store.seek(self.stored)
+            write_all(self.store.write, body, self.budget, 'scratch')
+            self.table[glyph_id] = (kind, self.stored, len(body), source, start, span)
+            self.stored += len(body)
         header = glyph_id.to_bytes(4, 'little') + bytes([kind])
         self.raw_hash.update(header)
         self.raw_hash.update(body)
@@ -253,8 +296,16 @@ class Session:
 
     def _load(self, glyph_id):
         kind, start, length, offset, _, _ = self.table[glyph_id]
-        self.store.seek(start)
-        return kind, read_exact(self.store, length, start, self.budget), offset
+        try:
+            if self.backed:
+                self.backing.seek(start)
+                return kind, read_exact(self.backing, length, start, self.budget), offset
+            self.store.seek(start)
+            return kind, read_exact(self.store, length, start, self.budget), offset
+        except OSError as exc:
+            if self.backed:
+                raise CodecError('io', 'output') from exc
+            raise
 
     def _parse(self):
         header = yield from self._read(HEADER.size if self.packed else RAW.size)
