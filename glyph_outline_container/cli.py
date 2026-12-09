@@ -219,18 +219,49 @@ def main(argv=None):
         for name, field in Limits.__dataclass_fields__.items():
             command.add_argument('--' + name.replace('_', '-'), dest=name, default=field.default,
                                  type=float if name == 'seconds' else int)
+    distribute_cmd = sub.add_parser('distribute')
+    distribute_cmd.add_argument('input')
+    distribute_cmd.add_argument('--out-dir', required=True)
+    distribute_cmd.add_argument('--id', dest='ids', required=True, type=int, action='append')
+    distribute_cmd.add_argument('--max-packs', required=True, type=int, choices=(1, 2))
+    distribute_cmd.add_argument('--transfer-cap', required=True, type=int)
+    distribute_cmd.add_argument('--decode-cap', required=True, type=int)
+    for name, field in Limits.__dataclass_fields__.items():
+        distribute_cmd.add_argument('--' + name.replace('_', '-'), dest=name, default=field.default,
+                                    type=float if name == 'seconds' else int)
+    receive_cmd = sub.add_parser('receive')
+    receive_cmd.add_argument('input')
+    receive_cmd.add_argument('--output', required=True)
+    receive_cmd.add_argument('--id', dest='ids', required=True, type=int, action='append')
+    receive_cmd.add_argument('--transfer-cap', required=True, type=int)
+    receive_cmd.add_argument('--decode-cap', required=True, type=int)
+    for name, field in Limits.__dataclass_fields__.items():
+        receive_cmd.add_argument('--' + name.replace('_', '-'), dest=name, default=field.default,
+                                 type=float if name == 'seconds' else int)
     args = parser.parse_args(argv)
     try:
         limits = Limits(**{name: getattr(args, name) for name in Limits.__dataclass_fields__})
         glyph_id = getattr(args, 'id', None)
-        if glyph_id is not None and not 0 <= glyph_id <= 0xffffffff:
+        if glyph_id is not None and not isinstance(glyph_id, list) and not 0 <= glyph_id <= 0xffffffff:
             raise ValueError('id')
     except ValueError as exc:
         parser.error(f'limit_or_id argument {exc}')
     try:
         barrier = test_barrier if os.environ.get('GOC_TEST_BARRIER') == '1' else None
-        print(json.dumps(operate(args.action, args.input, getattr(args, 'output', None),
-                                 glyph_id, limits=limits, barrier=barrier), sort_keys=True))
+        if args.action == 'distribute':
+            from .dispatch import distribute
+            result = distribute(args.input, args.out_dir, args.ids, args.max_packs,
+                                args.transfer_cap, args.decode_cap, limits=limits,
+                                barrier=barrier)
+        elif args.action == 'receive':
+            from .dispatch import receive
+            result = receive(args.input, args.output, args.ids,
+                             args.transfer_cap, args.decode_cap,
+                             limits=limits, barrier=barrier)
+        else:
+            result = operate(args.action, args.input, getattr(args, 'output', None),
+                             glyph_id, limits=limits, barrier=barrier)
+        print(json.dumps(result, sort_keys=True))
     except CodecError as exc:
         print(exc, file=sys.stderr)
         return 1
