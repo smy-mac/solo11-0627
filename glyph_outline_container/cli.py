@@ -66,21 +66,23 @@ def safe_artifact(info):
             and info.st_nlink == 1 and info.st_mode & 0o777 == 0o600)
 
 
-def check_target(directory, name, source_info):
+def check_target(directory, name, source_infos):
     try:
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return
     if not stat.S_ISREG(info.st_mode):
         raise CodecError('target_type', 'output')
-    if identity(info) == identity(source_info):
-        raise CodecError('same_file', 'output')
+    for source_info in source_infos:
+        if identity(info) == identity(source_info):
+            raise CodecError('same_file', 'output')
 
 
 @contextmanager
-def publication(path, source_info, deadline, barrier):
+def publication(path, source_info, deadline, barrier, extra_source_infos=()):
     target = Path(path)
     name = target.name
+    source_infos = [source_info, *extra_source_infos]
     lock_key = unicodedata.normalize('NFD', name).casefold() if sys.platform == 'darwin' else name
     if re.fullmatch(r'\.goc-[0-9a-f]{64}\.(lock|part)', lock_key):
         raise CodecError('target_reserved', 'output')
@@ -100,7 +102,7 @@ def publication(path, source_info, deadline, barrier):
             if exc.errno in (errno.EACCES, errno.EAGAIN):
                 raise CodecError('busy', 'output') from exc
             raise
-        check_target(directory, name, source_info)
+        check_target(directory, name, source_infos)
         try:
             stale = os.stat(part, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
@@ -120,7 +122,7 @@ def publication(path, source_info, deadline, barrier):
                 if barrier is not None:
                     barrier(deadline)
                 remaining(deadline, 'output')
-                check_target(directory, name, source_info)
+                check_target(directory, name, source_infos)
                 os.replace(part, name, src_dir_fd=directory, dst_dir_fd=directory)
                 committed = True
                 try:
@@ -209,9 +211,13 @@ def test_barrier(deadline):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='glyph_outline_container')
     sub = parser.add_subparsers(dest='action', required=True)
-    for action in ('encode', 'decode', 'verify', 'glyph'):
+    for action in ('encode', 'decode', 'verify', 'glyph', 'merge'):
         command = sub.add_parser(action)
-        command.add_argument('input')
+        if action == 'merge':
+            command.add_argument('left')
+            command.add_argument('right')
+        else:
+            command.add_argument('input')
         if action != 'verify':
             command.add_argument('--output', required=True)
         if action == 'glyph':
@@ -229,8 +235,14 @@ def main(argv=None):
         parser.error(f'limit_or_id argument {exc}')
     try:
         barrier = test_barrier if os.environ.get('GOC_TEST_BARRIER') == '1' else None
-        print(json.dumps(operate(args.action, args.input, getattr(args, 'output', None),
-                                 glyph_id, limits=limits, barrier=barrier), sort_keys=True))
+        if args.action == 'merge':
+            from .merge import merge_files
+            result = merge_files(args.left, args.right, args.output,
+                                 limits=limits, barrier=barrier)
+        else:
+            result = operate(args.action, args.input, getattr(args, 'output', None),
+                             glyph_id, limits=limits, barrier=barrier)
+        print(json.dumps(result, sort_keys=True))
     except CodecError as exc:
         print(exc, file=sys.stderr)
         return 1
