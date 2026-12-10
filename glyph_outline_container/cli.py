@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .codec import Budget, CodecError, Limits
 from .stream import Decoder, Encoder, glyph, write_all
+from .update import apply_update_files, make_update_files
 
 
 def remaining(deadline, role):
@@ -77,59 +78,124 @@ def check_target(directory, name, source_info):
         raise CodecError('same_file', 'output')
 
 
+class Publication:
+    """Cooperative lock plus staged atomic replace for one output path.
+
+    Enter as a context manager, write to ``stream`` (an unbuffered regular
+    ``.part`` file), then call :meth:`commit` (fsync, optional test barrier,
+    re-check, atomic replace, directory fsync).  Exiting without a successful
+    commit removes the staging file and leaves the target's original bytes
+    untouched.  The same lock naming is shared by every writer of the target
+    (encode/decode/glyph/apply-update), so concurrent cooperating processes
+    serialize on ``flock`` and losers receive ``busy output``.
+    """
+
+    def __init__(self, path, source_info, deadline):
+        target = Path(path)
+        self.target = target
+        self.name = target.name
+        lock_key = unicodedata.normalize('NFD', self.name).casefold() if sys.platform == 'darwin' else self.name
+        if re.fullmatch(r'\.goc-[0-9a-f]{64}\.(lock|part)', lock_key):
+            raise CodecError('target_reserved', 'output')
+        key = hashlib.sha256(os.fsencode(lock_key)).hexdigest()
+        self.lock_name = f'.goc-{key}.lock'
+        self.part_name = f'.goc-{key}.part'
+        self.source_info = source_info
+        self.deadline = deadline
+        self.directory = None
+        self.lock = None
+        self.stream = None
+        self.committed = False
+
+    def __enter__(self):
+        part_fd = None
+        try:
+            self.directory = os.open(self.target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            self.lock = os.open(self.lock_name, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                0o600, dir_fd=self.directory)
+            if not safe_artifact(os.fstat(self.lock)):
+                raise CodecError('lock_type', 'output')
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    raise CodecError('busy', 'output') from exc
+                raise
+            check_target(self.directory, self.name, self.source_info)
+            try:
+                stale = os.stat(self.part_name, dir_fd=self.directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not safe_artifact(stale):
+                    raise CodecError('scratch_type', 'output')
+                os.unlink(self.part_name, dir_fd=self.directory)
+            part_fd = os.open(self.part_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+                              0o600, dir_fd=self.directory)
+            self.stream = os.fdopen(part_fd, 'w+b', buffering=0)
+            part_fd = None
+        except BaseException:
+            if part_fd is not None:
+                os.close(part_fd)
+            self._close_handles()
+            raise
+        return self
+
+    def commit(self, barrier=None):
+        output = self.stream
+        remaining(self.deadline, 'output')
+        os.fsync(output.fileno())
+        if barrier is not None:
+            barrier(self.deadline)
+        remaining(self.deadline, 'output')
+        check_target(self.directory, self.name, self.source_info)
+        os.replace(self.part_name, self.name, src_dir_fd=self.directory,
+                   dst_dir_fd=self.directory)
+        self.committed = True
+        try:
+            os.fsync(self.directory)
+        except OSError as exc:
+            # Replacement already happened; durability of the directory entry
+            # is unconfirmed.  Callers re-open the target and verify/hash it.
+            raise CodecError('commit_uncertain', 'output') from exc
+
+    def _close_handles(self):
+        stream, self.stream = self.stream, None
+        lock, self.lock = self.lock, None
+        directory, self.directory = self.directory, None
+        if stream is not None:
+            stream.close()
+        if lock is not None:
+            os.close(lock)
+        if directory is not None:
+            os.close(directory)
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+            if not self.committed and self.directory is not None:
+                try:
+                    os.unlink(self.part_name, dir_fd=self.directory)
+                except FileNotFoundError:
+                    pass
+        finally:
+            if self.lock is not None:
+                os.close(self.lock)
+                self.lock = None
+            if self.directory is not None:
+                os.close(self.directory)
+                self.directory = None
+        return False
+
+
 @contextmanager
 def publication(path, source_info, deadline, barrier):
-    target = Path(path)
-    name = target.name
-    lock_key = unicodedata.normalize('NFD', name).casefold() if sys.platform == 'darwin' else name
-    if re.fullmatch(r'\.goc-[0-9a-f]{64}\.(lock|part)', lock_key):
-        raise CodecError('target_reserved', 'output')
-    key = hashlib.sha256(os.fsencode(lock_key)).hexdigest()
-    lock_name, part = f'.goc-{key}.lock', f'.goc-{key}.part'
-    with ExitStack() as cleanup:
-        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-        cleanup.callback(os.close, directory)
-        lock = os.open(lock_name, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                       0o600, dir_fd=directory)
-        cleanup.callback(os.close, lock)
-        if not safe_artifact(os.fstat(lock)):
-            raise CodecError('lock_type', 'output')
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN):
-                raise CodecError('busy', 'output') from exc
-            raise
-        check_target(directory, name, source_info)
-        try:
-            stale = os.stat(part, dir_fd=directory, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            if not safe_artifact(stale):
-                raise CodecError('scratch_type', 'output')
-            os.unlink(part, dir_fd=directory)
-        fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory)
-        committed = False
-        try:
-            with os.fdopen(fd, 'w+b', buffering=0) as output:
-                yield output
-                remaining(deadline, 'output')
-                os.fsync(output.fileno())
-                if barrier is not None:
-                    barrier(deadline)
-                remaining(deadline, 'output')
-                check_target(directory, name, source_info)
-                os.replace(part, name, src_dir_fd=directory, dst_dir_fd=directory)
-                committed = True
-                try:
-                    os.fsync(directory)
-                except OSError as exc:
-                    raise CodecError('commit_uncertain', 'output') from exc
-        finally:
-            if not committed:
-                os.unlink(part, dir_fd=directory)
+    publisher = Publication(path, source_info, deadline)
+    with publisher:
+        yield publisher.stream
+        publisher.commit(barrier)
 
 
 def verify_output(output, result, limits, deadline):
@@ -206,6 +272,12 @@ def test_barrier(deadline):
         raise CodecError('barrier', 'output')
 
 
+def add_limit_arguments(command):
+    for name, field in Limits.__dataclass_fields__.items():
+        command.add_argument('--' + name.replace('_', '-'), dest=name, default=field.default,
+                            type=float if name == 'seconds' else int)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='glyph_outline_container')
     sub = parser.add_subparsers(dest='action', required=True)
@@ -216,21 +288,59 @@ def main(argv=None):
             command.add_argument('--output', required=True)
         if action == 'glyph':
             command.add_argument('--id', required=True, type=int)
-        for name, field in Limits.__dataclass_fields__.items():
-            command.add_argument('--' + name.replace('_', '-'), dest=name, default=field.default,
-                                 type=float if name == 'seconds' else int)
+        add_limit_arguments(command)
+    make_update = sub.add_parser(
+        'make-update', aliases=['publish-update'],
+        help='build a GOCU update from two verified old/new GOC1 files')
+    make_update.add_argument('old', help='stable old GOC1 regular file')
+    make_update.add_argument('new', help='publisher new GOC1 regular file')
+    make_update.add_argument('--output', required=True, help='GOCU update file to publish')
+    add_limit_arguments(make_update)
+    apply_update_cmd = sub.add_parser(
+        'apply-update', aliases=['apply'],
+        help='apply a GOCU update to the installed GOC1 (upgrade or rollback)')
+    apply_update_cmd.add_argument('update', help='GOCU update file, or - for stdin')
+    apply_update_cmd.add_argument('install', help='installed GOC1 path (replaced atomically)')
+    direction = apply_update_cmd.add_mutually_exclusive_group()
+    direction.add_argument('--upgrade', action='store_true',
+                           help='move the installed old version to the publisher new version')
+    direction.add_argument('--rollback', action='store_true',
+                          help='move the installed new version back to the old version')
+    apply_update_cmd.add_argument('--direction', choices=('upgrade', 'rollback'), default=None,
+                                  help='explicit direction (alternative to --upgrade/--rollback)')
+    add_limit_arguments(apply_update_cmd)
     args = parser.parse_args(argv)
     try:
         limits = Limits(**{name: getattr(args, name) for name in Limits.__dataclass_fields__})
         glyph_id = getattr(args, 'id', None)
         if glyph_id is not None and not 0 <= glyph_id <= 0xffffffff:
             raise ValueError('id')
+        if args.action == 'apply-update':
+            flags = sum((bool(getattr(args, 'upgrade', False)),
+                         bool(getattr(args, 'rollback', False)),
+                         args.direction is not None))
+            if flags != 1:
+                parser.error('apply-update requires exactly one of --upgrade, --rollback or --direction')
+            if args.direction is not None:
+                direction_name = args.direction
+            elif args.upgrade:
+                direction_name = 'upgrade'
+            else:
+                direction_name = 'rollback'
     except ValueError as exc:
         parser.error(f'limit_or_id argument {exc}')
     try:
         barrier = test_barrier if os.environ.get('GOC_TEST_BARRIER') == '1' else None
-        print(json.dumps(operate(args.action, args.input, getattr(args, 'output', None),
-                                 glyph_id, limits=limits, barrier=barrier), sort_keys=True))
+        if args.action == 'make-update':
+            result = make_update_files(args.old, args.new, args.output,
+                                       limits=limits, barrier=barrier)
+        elif args.action == 'apply-update':
+            result = apply_update_files(args.update, args.install, direction_name,
+                                        limits=limits, barrier=barrier)
+        else:
+            result = operate(args.action, args.input, getattr(args, 'output', None),
+                             glyph_id, limits=limits, barrier=barrier)
+        print(json.dumps(result, sort_keys=True))
     except CodecError as exc:
         print(exc, file=sys.stderr)
         return 1

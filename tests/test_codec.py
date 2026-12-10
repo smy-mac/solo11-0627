@@ -11,6 +11,10 @@ import tempfile
 import time
 import unittest
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from glyph_outline_container import CodecError, Decoder, Encoder, Limits, glyph
 from oracle import block, expanded, open_pack, pack, raw, raw_record
 
